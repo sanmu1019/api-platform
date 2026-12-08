@@ -107,11 +107,12 @@ Api-Key: test123
 
 ## 配置
 
-项目统一使用 `config.json`，从 `config.json.example` 复制后修改即可。
+本地启动与 systemd 读取 `config.json`。Docker Compose 将 `config.production.json` 挂载为容器内的配置。
+两个文件均可从 `config.json.example` 复制后编辑。
 
 ### 生产环境
 
-生产环境请直接编辑 `config.json`，至少修改以下字段：
+在部署实际读取的文件中设置以下生产配置：
 
 ```json
 {
@@ -120,7 +121,9 @@ Api-Key: test123
   "admin_token": "请替换成强随机字符串",
   "default_api_keys": "请替换成强随机 key:默认用户",
   "allow_self_register": false,
-  "admin_public_path": "/manage-api",
+  "require_api_key": true,
+  "admin_public_path": "/你的后台路径",
+  "admin_ip_allowlist": "你的管理端公网IP",
   "rate_limit_per_minute": 120
 }
 ```
@@ -137,6 +140,7 @@ Api-Key: test123
 | `admin_ip_allowlist` | 空 | 逗号分隔的 IP，仅允许这些 IP 访问后台 |
 | `admin_public_path` | `/manage-api` | 后台路径，可改冷门路径减少扫描 |
 | `rate_limit_per_minute` | `120` | 单 IP 每分钟请求上限，0 为不限 |
+| `media_rate_limit_per_minute` | `10` | 通用视频解析、抖音解析和 B 站视频流各自的单 IP 每分钟上限，0 为不限 |
 | `enable_douyin` | `true` | 是否启用抖音解析接口 |
 | `douyin_proxy` | 空 | 抖音解析代理地址，国内服务器必填（如 `http://127.0.0.1:7890`） |
 | `wxsph_cookie` | 空 | 视频号解析用的元宝 Cookie，也可用环境变量 `WXSPH_COOKIE` |
@@ -144,7 +148,8 @@ Api-Key: test123
 | `qqmusic_cookie` | 空 | QQ 音乐登录 Cookie（含 `uin`、`qqmusic_key`），配置后音乐搜索才返回播放地址，见 [API.md](API.md#qq-音乐搜索) |
 | `HTTP_PROXY` / `HTTPS_PROXY` | 空 | 系统环境变量，音乐搜索会走该代理 |
 
-> Cookie 类配置含个人登录态，只写在本地 `config.json`（已被 git 忽略），不要写进 `config.json.example` 或提交。
+> Cookie 类配置含个人登录态，请保存到部署实际读取的配置文件。两份配置文件均已被 Git 忽略。
+> 通用视频解析和 B 站视频流直接连接已校验的公网目标。需要特殊传输协议或 JavaScript 运行时的平台可能无法使用通用兜底。
 
 > ⚠️ **`environment=production` 必须配合 HTTPS**：该模式下后台 Cookie 会带
 > `Secure` 属性，用纯 HTTP 访问时浏览器不会保存它，表现为"登录成功但一直是未登录状态"。
@@ -240,11 +245,14 @@ python scripts/smoke_spider_apis.py # 爬虫相关接口
 cd /opt
 git clone https://github.com/sanmu1019/api-platform.git
 cd api-platform
-cp config.json.example config.json
+cp -n config.json.example config.production.json
 mkdir -p data
-# 编辑 config.json，填入生产配置（见上文）
+# 编辑 config.production.json，填入生产配置（见上文）
 docker compose up -d --build
 ```
+
+Compose 强制启用生产模式和 Api-Key 鉴权，关闭自助注册与调试。端口只发布到宿主机回环地址。
+通过宿主机 HTTPS 反向代理对外服务。升级现有容器前，请先确认生产配置文件中的凭据和平台设置。
 
 容器以非 root 用户（UID 10001）运行，挂载的 `data/` 目录需确保可写：
 

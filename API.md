@@ -490,15 +490,16 @@ GET|POST /api/douyin/parse?url=https://v.douyin.com/xxx&timeout=6
 
 抖音去水印解析，支持图文、短视频，支持分享短链接。通过官方详情接口（`/aweme/v1/web/aweme/detail/` + a_bogus 签名 + ttwid）获取无水印地址。可通过 `enable_douyin` 配置关闭。
 
-> **⚠️ 国内网络需要代理**：抖音对国内服务器 IP 有风控，直连详情接口会返回 403。在 `config.json` 中配置 `douyin_proxy`（如 `"http://127.0.0.1:7890"`）即可走代理解析。解析失败时错误信息会提示是否已配置代理。
+> 如果直连抖音失败，可在部署读取的配置文件中设置 `douyin_proxy`。Compose 的配置文件是
+> `config.production.json`，本地启动读取 `config.json`。
 
 **如何配置代理：**
 
-1. 打开项目根目录的 `config.json`（从 `config.json.example` 复制一份）
+1. 打开部署读取的配置文件
 2. 在 `enable_douyin` 下方添加一行：`"douyin_proxy": "http://127.0.0.1:7890"`
 3. 值填你的代理地址，支持 HTTP/HTTPS 代理（如 Clash 默认 `http://127.0.0.1:7890`、V2Ray 默认 `http://127.0.0.1:10809`）
 4. 保存后重启服务（`python main.py`）
-5. 调用接口时加 `debug=true`，响应的 `debug.proxy` 字段会显示当前使用的代理地址，确认是否生效
+5. 在开发环境携带有效 Api-Key 并指定 `debug=true`，可查看 `debug.proxy_enabled`。`probe=true` 也需要开发环境和有效 Api-Key。
 
 配置示例：
 ```json

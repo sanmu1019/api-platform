@@ -1,3 +1,5 @@
+-c requirements.lock
+
 fastapi>=0.115.0,<1.0.0
 uvicorn>=0.30.0,<1.0.0
 requests>=2.31.0,<3.0.0
@@ -5,9 +7,14 @@ pytest>=8.0.0,<9.0.0
 # fastapi.testclient(基于 starlette)在运行时需要 httpx，否则测试直接报
 # RuntimeError: The starlette.testclient module requires the httpx package。
 # 这里显式声明，保证 `pip install -r requirements.txt` 之后能直接跑 pytest。
-httpx>=0.27.0,<1.0.0
+httpx==0.28.1
+httpcore==1.0.9
 chinesecalendar>=1.9.0,<2.0.0
 lunar-python>=1.4.0,<2.0.0
-yt-dlp>=2024.1.0,<2028.0.0
+yt-dlp==2026.10.26
 fake-useragent>=2.0.0,<3.0.0
 pypinyin>=0.50.0,<1.0.0
+# 抖音主解析链路 RENDER_DATA 的 __ac_signature 由 acrawler.js（嵌入 V8）生成。
+# 优先用 py_mini_racer 嵌入 V8；该版本提供平台 wheel，若当前平台无法使用，
+# apis/douyin/ac_sign.py 会自动回退到本机 node 运行 acrawler.js，无需此依赖。
+py_mini_racer>=0.6.0,<0.7.0

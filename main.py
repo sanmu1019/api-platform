@@ -20,6 +20,7 @@ from core.middleware import AccessLogMiddleware, AdminIPAllowlistMiddleware, Rat
 from core.routing import api_route_index, route_exists
 
 SITE_FALLBACK = DEFAULT_SITE_SETTINGS
+_PROJECT_ROOT = Path(__file__).resolve().parent
 
 # 乱码判定：编码错乱会留下 U+FFFD 或典型错位汉字；而单个 "?" 是合法标点
 # （例如"这是什么?"），原来一并判为损坏，会把正常标题/描述静默覆盖成内置文案。
@@ -83,7 +84,7 @@ async def lifespan(app: FastAPI):
 
 
 def _read_frontend_page(filename: str) -> HTMLResponse:
-    path = Path("frontend") / filename
+    path = _PROJECT_ROOT / "frontend" / filename
     if not path.exists():
         raise HTTPException(status_code=404, detail="Page not found")
     return HTMLResponse(path.read_text(encoding="utf-8"))
@@ -109,8 +110,8 @@ def create_app() -> FastAPI:
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)
 
-    app.mount("/static", StaticFiles(directory="static"), name="static")
-    app.mount("/frontend", StaticFiles(directory="frontend"), name="frontend")
+    app.mount("/static", StaticFiles(directory=_PROJECT_ROOT / "static"), name="static")
+    app.mount("/frontend", StaticFiles(directory=_PROJECT_ROOT / "frontend"), name="frontend")
 
     if settings.cors_origin_list:
         app.add_middleware(

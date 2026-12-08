@@ -41,6 +41,14 @@ class VideoInfo:
     author: VideoAuthor = dataclasses.field(default_factory=VideoAuthor)
 
 
+class VideoParseBusy(RuntimeError):
+    pass
+
+
+class VideoParseTimeout(RuntimeError):
+    pass
+
+
 class BaseParser(ABC):
     @staticmethod
     def get_default_headers() -> Dict[str, str]:

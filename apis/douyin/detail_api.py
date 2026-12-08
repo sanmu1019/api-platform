@@ -102,6 +102,7 @@ def _get_ttwid(session: requests.Session, timeout: float) -> str:
             "union": True,
         },
         timeout=timeout,
+        allow_redirects=False,
     )
     if response.status_code != 200:
         raise RuntimeError(f"获取抖音 ttwid 失败，状态码: {response.status_code}")
@@ -125,8 +126,8 @@ def _extract_aweme_detail(response: requests.Response) -> tuple[Optional[dict[st
         return None, f"抖音详情接口失败，状态码: {response.status_code}"
     try:
         payload = response.json()
-    except ValueError as exc:
-        return None, f"抖音详情接口返回不是 JSON: {exc}"
+    except ValueError:
+        return None, "抖音详情接口返回不是 JSON"
     if not isinstance(payload, dict) or payload.get("status_code") not in (0, "0"):
         return None, "抖音详情接口未返回有效数据"
     aweme = payload.get("aweme_detail")
@@ -146,6 +147,8 @@ def fetch_aweme_detail(
 
     owns_session = session is None
     session = session or requests.Session()
+    if owns_session:
+        session.trust_env = False
     if settings.douyin_proxy:
         session.proxies = {"http": settings.douyin_proxy, "https": settings.douyin_proxy}
     query = _build_detail_query(item_id)
@@ -157,7 +160,9 @@ def fetch_aweme_detail(
             global _ttwid_cache, _ttwid_cache_time
             try:
                 ttwid = _get_ttwid(session, timeout)
-            except (RuntimeError, requests.RequestException) as exc:
+            except requests.RequestException as exc:
+                return None, f"获取抖音 ttwid 失败：{type(exc).__name__}"
+            except RuntimeError as exc:
                 return None, str(exc)
 
             signature = generate_a_bogus(query, DESKTOP_USER_AGENT)
@@ -171,9 +176,10 @@ def fetch_aweme_detail(
                         "User-Agent": DESKTOP_USER_AGENT,
                     },
                     timeout=timeout,
+                    allow_redirects=False,
                 )
             except requests.RequestException as exc:
-                return None, f"网络请求失败: {exc}"
+                return None, f"网络请求失败: {type(exc).__name__}"
 
             aweme, failure = _extract_aweme_detail(response)
             if aweme:

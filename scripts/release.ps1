@@ -13,14 +13,17 @@ $items = @(
     "admin",
     "apis",
     "core",
+    "frontend",
     "static",
     "tests",
     "deploy",
     "Dockerfile",
     "docker-compose.yml",
+    "docker-entrypoint.sh",
     "DEPLOY.md",
     "README.md",
     "requirements.txt",
+    "requirements.lock",
     "config.json.example"
 )
 

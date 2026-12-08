@@ -14,7 +14,15 @@ tar \
   --exclude='.pytest_cache' \
   --exclude='__pycache__' \
   --exclude='data/*.sqlite3' \
+  --exclude='data/*.sqlite3-*' \
   --exclude='config.json' \
+  --exclude='config.production.json' \
+  --exclude='.env' \
+  --exclude='.env.*' \
+  --exclude='*.tar.gz' \
+  --exclude='backup' \
+  --exclude='dist' \
+  --exclude='apis/data/history_today.blocklist.txt' \
   -czf "dist/${NAME}.tar.gz" .
 
 echo "release: dist/${NAME}.tar.gz"

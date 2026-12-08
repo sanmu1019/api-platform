@@ -7,22 +7,17 @@
 
 ## 1. 准备配置
 
-如果你本地已经存有一份配好强随机凭据的生产配置，可以直接复用：
+Compose 读取 `config.production.json`。如果已有生产配置，保留其中的凭据和业务设置。
+首次部署时，从模板创建该文件：
 
 ```bash
-cp config.production.json config.json
+cp -n config.json.example config.production.json
 ```
 
-> ⚠️ `config.production.json` **不在仓库里**（已被 `.gitignore` 与 `.dockerignore`
-> 排除，因为它含真实凭据）。**克隆仓库后没有这个文件**，请改用下面的模板方式。
+systemd 部署读取 `config.json`，并通过服务环境变量启用生产模式和 Api-Key 鉴权。
+两个配置文件都由部署者在服务器上保存，Git 和 Docker 构建上下文均忽略它们。
 
-或者从模板开始手工配置：
-
-```bash
-cp config.json.example config.json
-```
-
-至少修改这些字段：
+生产环境至少设置以下字段：
 
 ```json
 {
@@ -30,7 +25,9 @@ cp config.json.example config.json
   "host": "0.0.0.0",
   "admin_token": "请替换成强随机字符串",
   "default_api_keys": "请替换成强随机 key:默认用户",
-  "admin_public_path": "/manage-api",
+  "admin_public_path": "/你的后台路径",
+  "admin_ip_allowlist": "你的管理端公网IP",
+  "require_api_key": true,
   "allow_self_register": false
 }
 ```
@@ -43,6 +40,17 @@ cp config.json.example config.json
 > 启动日志里告警；`environment=production` 时直接拒绝启动。
 
 ## 2. Docker Compose 部署
+
+Compose 强制启用生产模式和 Api-Key 鉴权，关闭自助注册与调试。容器端口只发布到宿主机的
+`127.0.0.1:8000`。让宿主机的 HTTPS 反向代理转发到此地址。
+
+现有部署升级前，将实际使用的生产凭据、Cookie 和平台代理设置复制到 `config.production.json`，
+确认该文件对容器 UID 10001 可读。若反向代理运行在宿主机上，通过访问日志确认后端看到的代理连接地址，
+将该地址加入 `trusted_proxies`。启用后台 IP 白名单后，用允许和未允许的客户端分别验证后台访问。
+若为抖音配置出站代理，代理侧也应禁止访问私网、回环和链路本地地址。
+
+Compose 和 systemd 使用单 worker，进程内请求限流、后台登录失败计数和抖音请求间隔在这个部署方式下共享。
+横向扩容时，将这些限制迁至共享存储或由统一入口实施等效限制。
 
 容器以非 root 用户（UID 10001）运行，而 `docker-compose.yml` 会把宿主机的
 `./data` 挂载进容器。挂载目录会覆盖镜像内的权限设置，所以**必须先让宿主机上的
@@ -60,9 +68,8 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-> 若启动日志出现 `unable to open database file` / `attempt to write a readonly database`，
-> 基本都是这一步的权限没做。不想调整目录权限的话，删掉 `Dockerfile` 里的
-> `useradd` 与 `USER appuser` 两段，容器会退回 root 运行。
+> 若启动日志出现 `unable to open database file` 或 `attempt to write a readonly database`，
+> 检查挂载目录对 UID 10001 是否可写。
 
 健康检查：
 
