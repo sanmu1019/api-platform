@@ -43,6 +43,7 @@ class Settings(BaseModel):
     xiaohongshu_cookie: str = ""
     require_api_key: bool = False
     rate_limit_per_minute: int = 120
+    media_rate_limit_per_minute: int = 10
     self_register_quota_per_day: int = 1000
 
     # 公网安全配置。

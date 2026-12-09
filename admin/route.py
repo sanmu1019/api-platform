@@ -1,10 +1,13 @@
 ﻿from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import tempfile
 import time
 from collections import defaultdict, deque
+from contextlib import closing
 from io import StringIO
 from hmac import compare_digest
 from typing import Any
@@ -572,11 +575,34 @@ def access_logs_csv(limit: int = Query(1000, ge=1, le=10000), status_min: int | 
 @router.get("/backup/database", dependencies=[Depends(verify_admin_token)])
 def backup_database():
     path = Path(settings.database_path)
-    if not path.exists():
+    if not path.is_file():
         raise HTTPException(status_code=404, detail="数据库文件不存在")
-    return FileResponse(
-        path,
+
+    descriptor, name = tempfile.mkstemp(prefix="api-backup-", suffix=".sqlite3")
+    os.close(descriptor)
+    snapshot = Path(name)
+    try:
+        with (
+            closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(snapshot)) as destination,
+        ):
+            source.backup(destination)
+    except (OSError, sqlite3.Error):
+        snapshot.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="生成数据库备份失败") from None
+    return _DatabaseBackupResponse(
+        snapshot,
         media_type="application/octet-stream",
         filename=path.name,
+        headers={"Cache-Control": "no-store"},
     )
+
+
+class _DatabaseBackupResponse(FileResponse):
+    async def __call__(self, scope, receive, send):
+        # Keep the snapshot until streaming completes, including disconnects.
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            Path(self.path).unlink(missing_ok=True)
 

@@ -15,6 +15,8 @@ from fastapi.responses import StreamingResponse
 
 from apis.data_loader import load_lines
 from core.depends import verify_api_key
+from core.netsecurity import check_public_url
+from core.public_http import PublicAsyncHTTPTransport
 
 router = APIRouter(prefix="/api", tags=["freeapi"], dependencies=[Depends(verify_api_key)])
 
@@ -135,14 +137,6 @@ def bilibili_cover(request: Request, bvid: str = Query(..., description="B站 BV
 _PASSTHROUGH_HEADERS = ("content-range", "content-length", "accept-ranges")
 
 
-def _is_public_stream_url(url: str) -> bool:
-    """视频流地址来自 B 站接口，会落到各种 PCDN 域名上，无法按域名白名单校验；只拒绝非 http(s) 与内网地址。"""
-    from core.netsecurity import resolve_public_host
-
-    parsed = urllib.parse.urlparse(url)
-    return parsed.scheme in ("http", "https") and resolve_public_host(parsed.hostname)[0]
-
-
 @router.get("/bilibili/proxy", name="bilibili_proxy")
 async def bilibili_proxy(
     request: Request,
@@ -207,7 +201,7 @@ async def bilibili_proxy(
 
     if not candidates:
         raise HTTPException(status_code=502, detail="未获取到视频流地址")
-    candidates = [u for u in candidates if _is_public_stream_url(u)]
+    candidates = [u for u in candidates if isinstance(u, str) and check_public_url(u, resolve_dns=False)[0]]
     if not candidates:
         raise HTTPException(status_code=502, detail="视频流地址不是公网地址")
 
@@ -217,7 +211,10 @@ async def bilibili_proxy(
     if range_header:
         upstream_headers["Range"] = range_header
 
-    client = httpx.AsyncClient(timeout=httpx.Timeout(30, connect=8), follow_redirects=False)
+    client = httpx.AsyncClient(
+        transport=PublicAsyncHTTPTransport(), trust_env=False,
+        timeout=httpx.Timeout(30, connect=8), follow_redirects=False,
+    )
     upstream = None
     last_exc: Exception | None = None
     for real_url in candidates:
@@ -244,7 +241,10 @@ async def bilibili_proxy(
             await upstream.aclose()
             await client.aclose()
 
-    out_headers = {"Content-Disposition": f'inline; filename="{bvid}.mp4"'}
+    out_headers = {
+        "Content-Disposition": f'inline; filename="{bvid}.mp4"',
+        "X-Content-Type-Options": "nosniff",
+    }
     for name in _PASSTHROUGH_HEADERS:
         if name in upstream.headers:
             out_headers[name.title()] = upstream.headers[name]
@@ -252,7 +252,7 @@ async def bilibili_proxy(
     return StreamingResponse(
         iter_video(),
         status_code=upstream.status_code,
-        media_type=upstream.headers.get("content-type", "video/mp4"),
+        media_type="video/mp4",
         headers=out_headers,
     )
 

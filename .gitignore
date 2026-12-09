@@ -53,3 +53,11 @@ apis/data/history_today.blocklist.txt
 
 # Local push workaround (China network)
 scripts/push_via_api.py
+
+# Local working files and export archives
+.env.*
+!.env.example
+.workbuddy/
+PROJECT_AUDIT_*.md
+*.tar.gz
+*.zip

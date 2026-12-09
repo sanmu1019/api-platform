@@ -15,6 +15,7 @@
   "xiaohongshu_cookie": "",
   "require_api_key": false,
   "rate_limit_per_minute": 120,
+  "media_rate_limit_per_minute": 10,
   "self_register_quota_per_day": 1000,
   "public_security_enabled": true,
   "allow_self_register": false,

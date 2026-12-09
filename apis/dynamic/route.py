@@ -1,6 +1,7 @@
 import json
 import re
 from datetime import datetime, timezone
+from html import escape
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -12,6 +13,8 @@ from core.depends import verify_api_key_value
 router = APIRouter(prefix="/api/custom", tags=["custom"])
 short_router = APIRouter(prefix="/api", tags=["custom"])
 _TEMPLATE_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
+_SENSITIVE_HEADERS = {"authorization", "proxy-authorization", "cookie", "api-key", "x-api-key", "admin-token"}
+_HTML_CSP = "sandbox; default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
 
 
 def _api_detail(slug: str) -> dict[str, Any]:
@@ -50,7 +53,7 @@ async def _template_context(slug: str, request: Request) -> dict[str, Any]:
         "method": request.method,
         "path": request.url.path,
         "query": dict(request.query_params),
-        "headers": dict(request.headers),
+        "headers": {key: value for key, value in request.headers.items() if key not in _SENSITIVE_HEADERS},
         "body": body_text,
         "json": body_json if body_json is not None else {},
         "client": {"host": request.client.host if request.client else ""},
@@ -68,12 +71,11 @@ def _lookup(context: dict[str, Any], key: str) -> Any:
     return current
 
 
-def _render_template(template: str, context: dict[str, Any]) -> str:
+def _render_template(template: str, context: dict[str, Any], *, html: bool = False) -> str:
     def replace(match: re.Match[str]) -> str:
         value = _lookup(context, match.group(1))
-        if isinstance(value, (dict, list)):
-            return json.dumps(value, ensure_ascii=False)
-        return str(value)
+        rendered = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
+        return escape(rendered) if html else rendered
 
     return _TEMPLATE_RE.sub(replace, template)
 
@@ -83,19 +85,20 @@ async def _handle_custom_api(
     request: Request,
 ):
     api = _api_detail(slug)
-    verify_api_key_value(request, api_name=api["name"])
+    key = request.headers.get("Api-Key") or request.headers.get("X-API-Key")
+    verify_api_key_value(request, key=key, api_name=api["name"])
     expected_method = (api.get("method") or "GET").upper()
     if request.method != expected_method:
         raise HTTPException(status_code=405, detail=f"请使用 {expected_method} 方法请求该接口")
 
     context = await _template_context(slug, request)
-    body = _render_template(api["response_body"] or "{}", context)
+    body = _render_template(api["response_body"] or "{}", context, html=api["response_type"] == "html")
     status_code = int(api.get("status_code") or 200)
 
     if api["response_type"] == "text":
         return PlainTextResponse(body, status_code=status_code)
     if api["response_type"] == "html":
-        return HTMLResponse(body, status_code=status_code)
+        return HTMLResponse(body, status_code=status_code, headers={"Content-Security-Policy": _HTML_CSP})
 
     try:
         data = json.loads(body)

@@ -1,8 +1,13 @@
 """抖音无水印解析。
 
-只走官方详情接口（/aweme/v1/web/aweme/detail/），a_bogus 签名 + ttwid。
-分享页不再内嵌作品数据（2026 年 8 月改版后 _ROUTER_DATA 只剩元数据），
-所以页面解析的兜底层已移除。国内 IP 被风控时请配置 douyin_proxy。
+解析链路（参考 BEelzebub594/DouyinParser v1.3.0）：
+  1. 主链路 RENDER_DATA：首页取 __ac_nonce → ac_sign 用 acrawler.js 生成
+     __ac_signature → 带这两个 Cookie 请求作品页，从内嵌 RENDER_DATA 取数据。
+     这一步绕过了抖音对官方详情接口的 Argus/uifid 安全门槛（否则 403）。
+  2. 兜底 官方详情接口（detail_api.py）：a_bogus 签名 + ttwid。
+
+分享页 _ROUTER_DATA 在 2026 年 8 月改版后只剩元数据、不再稳定，故页面解析
+兜底层已移除。国内 IP 被风控时请配置 douyin_proxy。
 """
 
 from __future__ import annotations
@@ -17,8 +22,9 @@ from dataclasses import dataclass, field
 from html import unescape
 from typing import Any
 
-from . import detail_api
+from . import detail_api, render_api
 from core.config import settings
+from core.public_http import PublicHTTPHandler, PublicHTTPSHandler
 
 
 URL_RE = re.compile(r'https?://[^\s<>"]+')
@@ -71,14 +77,14 @@ def _is_douyin_url(url: str) -> bool:
         return False
 
 
-def _validate_douyin_url(url: str) -> None:
+def _validate_douyin_url(url: str, *, resolve_dns: bool) -> None:
     if not _is_douyin_url(url):
         raise DouyinParseError("只允许解析抖音官方域名", {"input_url": url, "stage": "validate"})
     from core.netsecurity import check_public_url
 
-    ok, reason = check_public_url(url, resolve_dns=True)
+    ok, _ = check_public_url(url, resolve_dns=resolve_dns)
     if not ok:
-        raise DouyinParseError(f"不允许访问该地址：{reason}", {"input_url": url, "stage": "validate"})
+        raise DouyinParseError("不允许访问该地址", {"stage": "validate"})
 
 
 def _legacy_extract_url(text: str) -> str:
@@ -147,15 +153,19 @@ def _legacy_fetch(url: str, timeout: float = 6.0, max_bytes: int = 2_000_000) ->
 
 def _fetch(url: str, timeout: float = 6.0, max_bytes: int = 2_000_000) -> FetchResult:
     """Fetch Douyin pages with validation on the input and every redirect."""
-    _validate_douyin_url(url)
-    proxy_handler = urllib.request.ProxyHandler(
-        {"http": settings.douyin_proxy, "https": settings.douyin_proxy}
-    ) if settings.douyin_proxy else urllib.request.ProxyHandler({})
-    opener = urllib.request.build_opener(proxy_handler, _NoRedirectHandler())
+    proxy = settings.douyin_proxy
+    if proxy:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}), _NoRedirectHandler()
+        )
+    else:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), PublicHTTPHandler(), PublicHTTPSHandler(), _NoRedirectHandler()
+        )
 
     current_url = url
     for _ in range(6):
-        _validate_douyin_url(current_url)
+        _validate_douyin_url(current_url, resolve_dns=bool(proxy))
         req = urllib.request.Request(
             current_url,
             headers={
@@ -169,8 +179,11 @@ def _fetch(url: str, timeout: float = 6.0, max_bytes: int = 2_000_000) -> FetchR
             response = opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
             if exc.code not in _REDIRECT_STATUS:
-                raise
+                exc.close()
+                raise DouyinParseError("抖音页面请求失败", {"stage": "fetch", "status": exc.code}) from None
             response = exc
+        except (OSError, ValueError):
+            raise DouyinParseError("抖音页面请求失败", {"stage": "fetch"}) from None
 
         with response as resp:
             status = getattr(resp, "status", None) or getattr(resp, "code", None)
@@ -185,7 +198,6 @@ def _fetch(url: str, timeout: float = 6.0, max_bytes: int = 2_000_000) -> FetchR
                 continue
 
             final_url = resp.geturl() or current_url
-            _validate_douyin_url(final_url)
             raw = resp.read(max_bytes)
             charset = resp.headers.get_content_charset() or "utf-8"
             html = raw.decode(charset, errors="replace")
@@ -355,6 +367,84 @@ def _pick_image_url_groups(item: dict[str, Any]) -> list[list[str]]:
     return groups
 
 
+def _to_url_list(value: Any) -> list[str]:
+    """把 RENDER_DATA 里的封面/头像/图片（可能是字符串、列表或 {urlList:[...]}）统一成 url_list。"""
+    if isinstance(value, str) and value.startswith("http"):
+        return [value]
+    if isinstance(value, list):
+        return [u for u in value if isinstance(u, str) and u.startswith("http")]
+    if isinstance(value, dict):
+        for key in ("urlList", "url_list", "url"):
+            candidates = value.get(key)
+            if isinstance(candidates, str) and candidates.startswith("http"):
+                return [candidates]
+            if isinstance(candidates, list):
+                urls = [u for u in candidates if isinstance(u, str) and u.startswith("http")]
+                if urls:
+                    return urls
+    return []
+
+
+def _render_to_aweme(detail: dict[str, Any], item_id: str) -> dict[str, Any]:
+    """把 RENDER_DATA 的 videoDetail 适配成 aweme 形状，复用 _normalize_aweme。
+
+    RENDER_DATA 字段命名与官方详情接口不同（playAddr / authorInfo / cover 字符串等），
+    这里做一次映射，保证下游规范化逻辑只维护一份。
+    """
+    author_info = detail.get("authorInfo") if isinstance(detail.get("authorInfo"), dict) else {}
+    avatar = _to_url_list(author_info.get("avatarThumb") or author_info.get("avatar_thumb"))
+
+    vid = detail.get("video") if isinstance(detail.get("video"), dict) else {}
+    play_addr: dict[str, Any] = {"uri": str(vid.get("uri") or "").strip(), "url_list": []}
+    for entry in vid.get("playAddr") or []:
+        if isinstance(entry, dict):
+            src = entry.get("src")
+            if isinstance(src, str) and src.startswith("http"):
+                play_addr["url_list"].append(src)
+    cover_str = vid.get("cover") or (vid.get("coverUrlList") or [None])[0]
+
+    images: list[dict[str, Any]] = []
+    for img in detail.get("images") or []:
+        if not isinstance(img, dict):
+            continue
+        urls = _to_url_list(img.get("urlList") if "urlList" in img else img.get("url_list"))
+        if urls:
+            images.append({"url_list": urls})
+
+    music_info = detail.get("music") if isinstance(detail.get("music"), dict) else {}
+    music_play = music_info.get("playUrl") or music_info.get("play_url") or {}
+    if isinstance(music_play, str):
+        music_urls = [music_play] if music_play.startswith("http") else []
+    elif isinstance(music_play, dict):
+        music_urls = _to_url_list(music_play)
+    else:
+        music_urls = []
+
+    return {
+        "aweme_id": str(detail.get("awemeId") or detail.get("aweme_id") or item_id or ""),
+        "desc": detail.get("desc") or detail.get("title") or "",
+        "author": {
+            "uid": author_info.get("uid") or author_info.get("sec_uid") or "",
+            "nickname": author_info.get("nickname") or author_info.get("unique_id") or "",
+            "avatar_thumb": {"url_list": avatar},
+            "avatar_medium": {"url_list": avatar},
+            "avatar_larger": {"url_list": avatar},
+        },
+        "video": {
+            "duration": vid.get("duration"),
+            "play_addr": play_addr,
+            "cover": {"url_list": _to_url_list(cover_str)},
+            "download_addr": {},
+        },
+        "images": images,
+        "music": {
+            "title": music_info.get("title") or "",
+            "author": music_info.get("author") or "",
+            "play_url": {"url_list": music_urls},
+        },
+    }
+
+
 def _normalize_aweme(aweme: dict[str, Any], aweme_id: str, fetch: FetchResult, source_name: str) -> dict[str, Any]:
     author = aweme.get("author") if isinstance(aweme.get("author"), dict) else {}
     video = aweme.get("video") if isinstance(aweme.get("video"), dict) else {}
@@ -400,18 +490,27 @@ def _normalize_aweme(aweme: dict[str, Any], aweme_id: str, fetch: FetchResult, s
 
 
 def probe_douyin(text_or_url: str, timeout: float = 5.0) -> dict[str, Any]:
-    """只做链接提取和页面探测 + 详情接口尝试，用于 debug。"""
+    """只做链接提取和页面探测 + 两条解析链路尝试，用于 debug。"""
     input_url = extract_url(text_or_url)
     fetch = _fetch(input_url, timeout=timeout, max_bytes=500_000)
     aweme_id = _extract_aweme_id(fetch.final_url, fetch.html)
     item_id = detail_api.extract_item_id(fetch.final_url) or aweme_id
 
-    aweme = None
+    # 主链路 RENDER_DATA
+    render_aweme = None
+    render_failure = ""
+    if item_id:
+        render_aweme, render_failure = render_api.fetch_render_aweme(item_id, timeout=timeout)
+
+    # 兜底 官方详情接口
+    api_aweme = None
     detail_failure = ""
     if item_id:
-        aweme, detail_failure = detail_api.fetch_aweme_detail(item_id, timeout=timeout)
+        api_aweme, detail_failure = detail_api.fetch_aweme_detail(item_id, timeout=timeout)
 
-    normalized = _normalize_aweme(aweme, aweme_id, fetch, "detail_api") if aweme else {}
+    aweme = render_aweme or api_aweme
+    source = "render_data" if render_aweme else ("detail_api" if api_aweme else "")
+    normalized = _normalize_aweme(_render_to_aweme(aweme, item_id), item_id, fetch, source) if aweme else {}
 
     return {
         "input_url": input_url,
@@ -419,11 +518,12 @@ def probe_douyin(text_or_url: str, timeout: float = 5.0) -> dict[str, Any]:
         "status": fetch.status,
         "title": fetch.title,
         "aweme_id": aweme_id,
-        "source": "detail_api" if aweme else "",
+        "source": source,
         "raw_available": bool(aweme),
         "has_content": bool(normalized.get("images") or normalized.get("video_url")),
         "kind": normalized.get("kind", "unknown"),
-        "detail_failure": detail_failure,
+        "render_failed": bool(render_failure),
+        "detail_failed": bool(detail_failure),
         "hints": _script_hints(fetch.html),
     }
 
@@ -431,7 +531,8 @@ def probe_douyin(text_or_url: str, timeout: float = 5.0) -> dict[str, Any]:
 def _with_debug(
     result: dict[str, Any],
     fetch: FetchResult,
-    detail_failure: str,
+    render_failure: str = "",
+    detail_failure: str = "",
 ) -> dict[str, Any]:
     result["debug"] = {
         "fetch": {
@@ -442,8 +543,9 @@ def _with_debug(
         },
         "hints": _script_hints(fetch.html),
         "data_source": result.get("source", ""),
-        "detail_api_failure": detail_failure,
-        "proxy": settings.douyin_proxy or "direct (no proxy)",
+        "render_data_failed": bool(render_failure),
+        "detail_api_failed": bool(detail_failure),
+        "proxy_enabled": bool(settings.douyin_proxy),
     }
     return result
 
@@ -451,14 +553,17 @@ def _with_debug(
 def parse_douyin(text_or_url: str, timeout: float = 6.0, debug: bool = False) -> dict[str, Any]:
     """解析抖音分享文本或 URL。
 
-    走官方详情接口（a_bogus 签名 + ttwid）。国内 IP 被风控返回 403 时，
-    请在 config.json 中配置 douyin_proxy（如 http://127.0.0.1:7890）后重试。
+    解析链路（参考 BEelzebub594/DouyinParser v1.3.0）：
+      1. 主链路 RENDER_DATA：首页取 __ac_nonce → acrawler 生成 __ac_signature
+         → 带这两个 Cookie 请求作品页，从 RENDER_DATA 取数据（绕过 Argus 风控）；
+      2. 兜底 官方详情接口：a_bogus 签名 + ttwid（detail_api.py）。
+
+    国内 IP 被风控时，请在 config.json 配置 douyin_proxy（如 http://127.0.0.1:7892）。
     """
     input_url = extract_url(text_or_url)
     fetch = _fetch(input_url, timeout=timeout)
     aweme_id = _extract_aweme_id(fetch.final_url, fetch.html)
 
-    detail_failure = ""
     item_id = detail_api.extract_item_id(fetch.final_url) or aweme_id
     if not item_id:
         raise DouyinParseError(
@@ -466,28 +571,33 @@ def parse_douyin(text_or_url: str, timeout: float = 6.0, debug: bool = False) ->
             {"input_url": input_url, "final_url": fetch.final_url, "status": fetch.status},
         )
 
-    aweme, detail_failure = detail_api.fetch_aweme_detail(item_id, timeout=timeout)
-    if not aweme:
-        raise DouyinParseError(
-            "抖音详情接口未返回数据，可能触发风控或签名失效"
-            + ("；国内网络请配置 douyin_proxy 后重试" if not settings.douyin_proxy else f"（代理：{settings.douyin_proxy}）")
-            + (f"：{detail_failure}" if detail_failure else ""),
-            {
-                "input_url": input_url,
-                "final_url": fetch.final_url,
-                "status": fetch.status,
-                "title": fetch.title,
-                "aweme_id": aweme_id,
-                "detail_failure": detail_failure,
-                "proxy": settings.douyin_proxy or "direct (no proxy)",
-            },
-        )
+    # 主链路：RENDER_DATA（带 __ac_signature 安全握手）
+    render_failure = ""
+    render_aweme, render_failure = render_api.fetch_render_aweme(item_id, timeout=timeout)
+    if render_aweme:
+        result = _normalize_aweme(_render_to_aweme(render_aweme, item_id), item_id, fetch, "render_data")
+        if _has_substantive_content(result):
+            return _with_debug(result, fetch, render_failure=render_failure) if debug else result
+        render_failure = "RENDER_DATA 返回作品壳但无实质内容"
 
-    result = _normalize_aweme(aweme, item_id, fetch, "detail_api")
-    if not _has_substantive_content(result):
-        raise DouyinParseError(
-            "详情接口返回了作品壳但无实质内容（视频/图文数据缺失）",
-            {"input_url": input_url, "aweme_id": item_id, "kind": result.get("kind")},
-        )
+    # 兜底：官方详情接口（a_bogus + ttwid）
+    detail_failure = ""
+    api_aweme, detail_failure = detail_api.fetch_aweme_detail(item_id, timeout=timeout)
+    if api_aweme:
+        result = _normalize_aweme(api_aweme, item_id, fetch, "detail_api")
+        if _has_substantive_content(result):
+            return _with_debug(result, fetch, render_failure=render_failure, detail_failure=detail_failure) if debug else result
 
-    return _with_debug(result, fetch, detail_failure) if debug else result
+    raise DouyinParseError(
+        "抖音解析失败，未取得可用作品数据",
+        {
+            "input_url": input_url,
+            "final_url": fetch.final_url,
+            "status": fetch.status,
+            "title": fetch.title,
+            "aweme_id": aweme_id,
+            "render_failed": bool(render_failure),
+            "detail_failed": bool(detail_failure),
+            "proxy_enabled": bool(settings.douyin_proxy),
+        },
+    )

@@ -1,10 +1,7 @@
-import asyncio
-import os
-import re
 from urllib.parse import parse_qs, urljoin, urlparse
 import httpx
-from core.config import settings
 from core.netsecurity import check_public_url
+from core.public_http import PublicAsyncHTTPTransport
 
 
 _REDIRECT_STATUS = {301, 302, 303, 307, 308}
@@ -23,20 +20,11 @@ def get_val_from_url_by_query_key(url: str, query_key: str) -> str:
 
 
 def create_async_client(**kwargs) -> httpx.AsyncClient:
-    proxy = getattr(settings, "douyin_proxy", None)
-    if proxy:
-        kwargs["proxy"] = proxy
-    # 默认开启TLS校验，开发环境可以通过debug配置关闭
-    # Development may opt out; production must always verify certificates.
-    kwargs.setdefault(
-        "verify",
-        not (getattr(settings, "debug", False) and not getattr(settings, "is_production", False)),
-    )
-    return httpx.AsyncClient(**kwargs)
+    return httpx.AsyncClient(transport=PublicAsyncHTTPTransport(), trust_env=False, **kwargs)
 
 
 def validate_allowed_url(url: str, allowed_domains: tuple[str, ...]) -> None:
-    """Validate scheme, URL shape, allowlisted host, and public DNS resolution."""
+    """Validate the URL and allowlisted host before the transport resolves the host."""
     parsed = urlparse(url)
     if parsed.scheme.lower() not in {"http", "https"}:
         raise ValueError("仅允许 HTTP/HTTPS URL")
@@ -54,7 +42,7 @@ def validate_allowed_url(url: str, allowed_domains: tuple[str, ...]) -> None:
     if not any(host == domain or host.endswith("." + domain) for domain in allowed_domains):
         raise ValueError("URL 主机不在允许的域名范围内")
 
-    ok, reason = check_public_url(url, resolve_dns=True)
+    ok, reason = check_public_url(url, resolve_dns=False)
     if not ok:
         raise ValueError(reason)
 
@@ -70,10 +58,9 @@ async def safe_get(
     """GET a URL while validating every redirect target before requesting it."""
     current = url
     for _ in range(max_redirects + 1):
-        await asyncio.to_thread(validate_allowed_url, current, allowed_domains)
+        validate_allowed_url(current, allowed_domains)
         response = await client.get(current, follow_redirects=False, **kwargs)
         if response.status_code not in _REDIRECT_STATUS:
-            await asyncio.to_thread(validate_allowed_url, str(response.url), allowed_domains)
             return response
 
         location = response.headers.get("location")

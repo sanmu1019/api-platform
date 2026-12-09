@@ -165,10 +165,13 @@ class AccessLogMiddleware(BaseHTTPMiddleware):
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
+    _MEDIA_PATHS = {"/api/parse/video", "/api/douyin/parse", "/api/bilibili/proxy"}
+
     def __init__(self, app):
         super().__init__(app)
         self.window_seconds = 60
         self.limit = max(0, int(settings.rate_limit_per_minute or 0))
+        self.media_limit = max(0, settings.media_rate_limit_per_minute)
         self.bucket: dict[str, Deque[float]] = defaultdict(deque)
         self._last_sweep = time.time()
 
@@ -195,38 +198,41 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         for key in stale:
             self.bucket.pop(key, None)
 
-    async def dispatch(self, request: Request, call_next):
-        if self.limit <= 0 or not self._is_limited_path(request.url.path):
-            return await call_next(request)
-
-        ip = client_ip(request)
-        api_key = request.headers.get("Api-Key") or request.headers.get("X-API-Key") or ""
-        now = time.time()
-        self._sweep(now)
-
-        # 先按IP做全局限流，防止通过随机Api-Key绕过
-        ip_key = f"ip:{ip}"
-        q = self.bucket[ip_key]
-        while q and now - q[0] > self.window_seconds:
-            q.popleft()
-        if len(q) >= self.limit:
-            return JSONResponse(
-                status_code=429,
-                content={"detail": f"请求过于频繁，请稍后再试（限制：{self.limit}/分钟）"},
-                headers={"Retry-After": "60"},
-            )
-        q.append(now)
-
-        # 再按IP+Key做限流
-        key = f"{ip}:{api_key}"
+    def _consume(self, key: str, limit: int, now: float) -> bool:
         q = self.bucket[key]
         while q and now - q[0] > self.window_seconds:
             q.popleft()
-        if len(q) >= self.limit:
-            return JSONResponse(
-                status_code=429,
-                content={"detail": f"请求过于频繁，请稍后再试（限制：{self.limit}/分钟）"},
-                headers={"Retry-After": "60"},
-            )
+        if len(q) >= limit:
+            return False
         q.append(now)
+        return True
+
+    def _rejected(self, limit: int) -> JSONResponse:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": f"请求过于频繁，请稍后再试（限制：{limit}/分钟）"},
+            headers={"Retry-After": str(self.window_seconds)},
+        )
+
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        if not self._is_limited_path(path):
+            return await call_next(request)
+
+        ip = client_ip(request)
+        now = time.time()
+        self._sweep(now)
+        if self.limit > 0:
+            api_key = request.headers.get("Api-Key") or request.headers.get("X-API-Key") or ""
+            if not self._consume(f"ip:{ip}", self.limit, now):
+                return self._rejected(self.limit)
+            if not self._consume(f"key:{ip}:{api_key}", self.limit, now):
+                return self._rejected(self.limit)
+
+        media_path = path
+        if path.startswith("/api/v1/"):
+            media_path = "/api/" + path.removeprefix("/api/v1/")
+        if self.media_limit > 0 and media_path in self._MEDIA_PATHS:
+            if not self._consume(f"media:{ip}:{media_path}", self.media_limit, now):
+                return self._rejected(self.media_limit)
         return await call_next(request)

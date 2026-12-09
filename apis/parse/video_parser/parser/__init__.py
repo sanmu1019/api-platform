@@ -1,3 +1,4 @@
+import logging
 from urllib.parse import urlparse
 from .base import VideoInfo, VideoSource, ImgInfo, VideoAuthor
 from .kuaishou import KuaiShou
@@ -6,8 +7,9 @@ from .redbook import RedBook
 from .weibo import WeiBo
 from .xigua import XiGua
 from .acfun import AcFun
-from .ytdlp import YtDlpParser
-from core.config import settings
+from core.netsecurity import check_public_url
+
+logger = logging.getLogger(__name__)
 
 video_source_info_mapping = {
     VideoSource.KuaiShou: {
@@ -54,35 +56,33 @@ def _is_domain_match(url: str, domain_list: list[str]) -> bool:
         return False
 
 
+async def _parse_with_ytdlp(share_url: str) -> VideoInfo:
+    """用 yt-dlp 通用解析。YtDlpParser 懒加载，避免 yt-dlp 未安装时拖垮整个模块。"""
+    try:
+        from .ytdlp import YtDlpParser
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("yt-dlp 兜底解析不可用") from exc
+    return await YtDlpParser().parse_share_url(share_url)
+
+
 async def parse_video_share_url(share_url: str) -> VideoInfo:
+    if not check_public_url(share_url, resolve_dns=False)[0]:
+        raise ValueError("只允许解析公网 HTTP/HTTPS 链接")
     source = ""
     for item_source, item_source_info in video_source_info_mapping.items():
         if _is_domain_match(share_url, item_source_info["domain_list"]):
             source = item_source
             break
 
-    # 优先用专用解析器
+    # 优先用专用解析器；失败（平台改版/风控）则回退 yt-dlp 通用解析，
+    # 这样被废的爬虫有机会被持续维护的 yt-dlp 救回，而不是直接 500。
     if source:
         url_parser = video_source_info_mapping[source]["parser"]
-        _obj = url_parser()
-        video_info = await _obj.parse_share_url(share_url)
-        return video_info
+        try:
+            return await url_parser().parse_share_url(share_url)
+        except Exception as dedicated_err:
+            logger.warning(
+                "平台 %s 专用解析失败，回退 yt-dlp: %s", source, type(dedicated_err).__name__
+            )
 
-    # 找不到匹配平台，用 yt-dlp 通用解析器试试（不携带任何cookie）。
-    # 代理不应成为跳过 SSRF/DNS 校验的理由；代理端的 DNS 结果不可控。
-    # SSRF 防护：yt-dlp 接受任意域名，必须先确认目标不是内网/云元数据地址。
-    # - 未配置代理：服务端直连，做完整 DNS 解析后校验（防 DNS rebinding）。
-    from core.netsecurity import check_public_url
-    proxy = getattr(settings, "douyin_proxy", "") or ""
-    ok, reason = check_public_url(share_url, resolve_dns=True)
-    if not ok:
-        raise ValueError(f"不允许解析该地址：{reason}")
-
-    try:
-        parser = YtDlpParser(proxy=proxy)
-        video_info = await parser.parse_share_url(share_url)
-        return video_info
-    except ValueError:
-        raise
-    except Exception as e:
-        raise ValueError(f"无法解析该链接: {str(e)}")
+    return await _parse_with_ytdlp(share_url)

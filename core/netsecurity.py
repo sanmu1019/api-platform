@@ -14,67 +14,28 @@ _FORBIDDEN_HOSTNAMES = {"localhost", ""}
 _FORBIDDEN_SUFFIXES = (".localhost", ".localdomain", ".local", ".internal")
 
 
-def _ip_is_blocked(ip: ipaddress._BaseAddress) -> bool:
+def _ip_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local      # 含 169.254.0.0/16 云元数据
+        not ip.is_global
         or ip.is_reserved
         or ip.is_multicast
-        or ip.is_unspecified
     )
 
 
 def check_public_host(host: str | None, resolve_dns: bool = True) -> tuple[bool, str]:
-    """校验主机（IP 或域名）只会访问公网地址。
-
-    返回 (是否允许, 原因)。域名会在 DNS 解析后对所有结果 IP 再校验一次，
-    防止解析到内网地址（DNS rebinding）。
-    """
-    if not host:
-        return False, "主机名为空"
-
-    raw = host.strip()
-    h = raw.lower().rstrip(".")
-
-    if h in _FORBIDDEN_HOSTNAMES:
-        return False, "禁止访问本地主机"
-    if any(h == s.lstrip(".") or h.endswith(s) for s in _FORBIDDEN_SUFFIXES):
-        return False, "禁止访问本地主机名"
-
-    # 字面量 IP
-    try:
-        ip = ipaddress.ip_address(raw.split("%")[0])
-    except ValueError:
-        ip = None
-    if ip is not None:
-        if _ip_is_blocked(ip):
-            return False, f"禁止访问内网/保留地址 {raw}"
-        return True, ""
-
-    # 域名：DNS 解析后逐 IP 校验
-    if resolve_dns:
-        try:
-            infos = socket.getaddrinfo(raw, None)
-        except socket.gaierror:
-            return False, "无法解析该域名"
-        except Exception:
-            return False, "域名解析异常"
-        if not infos:
-            return False, "域名无解析结果"
-        for info in infos:
-            ip_str = (info[4][0] or "").split("%")[0]
-            try:
-                resolved = ipaddress.ip_address(ip_str)
-            except ValueError:
-                continue
-            if _ip_is_blocked(resolved):
-                return False, f"域名解析到内网/保留地址 {ip_str}"
-    return True, ""
+    """校验主机名或公网 IP，可选择同时检查 DNS 结果。"""
+    allowed, reason, _ = _resolve_public_host(host, resolve_dns)
+    return allowed, reason
 
 
 def resolve_public_host(host: str | None) -> tuple[bool, str, list[str]]:
     """Validate a host and return the validated addresses used for the connection."""
+    return _resolve_public_host(host, True)
+
+
+def _resolve_public_host(host: str | None, resolve_dns: bool) -> tuple[bool, str, list[str]]:
     if not host:
         return False, "主机名为空", []
 
@@ -93,9 +54,11 @@ def resolve_public_host(host: str | None) -> tuple[bool, str, list[str]]:
         if _ip_is_blocked(ip):
             return False, f"禁止访问内网/保留地址 {raw}", []
         return True, "", [str(ip)]
+    if not resolve_dns:
+        return True, "", []
 
     try:
-        infos = socket.getaddrinfo(raw, None)
+        infos = socket.getaddrinfo(raw, None, type=socket.SOCK_STREAM)
     except socket.gaierror:
         return False, "无法解析该域名", []
     except Exception:
